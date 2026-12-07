@@ -1,0 +1,26 @@
+# Ansible
+*.retry
+
+# Секреты
+vault_pass.txt
+*.vault
+.vault_pass
+
+# Логи и кэш
+*.log
+__pycache__/
+.cache/
+
+# Локальные инвентари с секретами (общие — не трогаем)
+# inventory/production/
+
+# Vagrant (если будет использоваться)
+.vagrant/
+
+# IDE
+.vscode/
+.idea/
+
+# ОС
+Thumbs.db
+.DS_Store

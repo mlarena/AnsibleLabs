@@ -1,0 +1,308 @@
+# Тестовая среда для изучения Ansible
+
+Всё железо: VMware Workstation Pro 25H2u1, Intel Core i9-14900HX, 64 ГБ RAM, 500 ГБ свободного места,
+дистрибутив `debian-12.12.0-amd64-DVD-1.iso`.
+
+## 1. Сколько виртуалок и зачем
+
+| Имя     | Роль                | CPU | RAM  | Диск |
+|---------|---------------------|-----|------|------|
+| control | узел управления (здесь Ansible) | 2 | 2 ГБ | 20 ГБ |
+| node1   | web: два .NET Core MVC + nginx | 2 | 2 ГБ | 20 ГБ |
+| node2   | db: PostgreSQL для двух приложений | 1 | 2 ГБ | 30 ГБ |
+| node3   | узел для восстановления бэкапов и отладки | 1 | 1 ГБ | 20 ГБ |
+
+Итого ~8 ГБ RAM и ~90 ГБ диска — на вашем железе запас огромный.
+Можно спокойно добавить ещё виртуалок (например, для кластера PostgreSQL).
+
+Один Debian DVD-1 ISO хватает на все 4 машины — ставим по очереди с одного образа.
+
+## 1.1 Целевая архитектура
+
+Разворачиваем реальное окружение: PostgreSQL + два готовых веб-приложения .NET Core MVC (`app1`, `app2`).
+
+| Компонент | Где | Порт | Назначение |
+|-----------|-----|------|------------|
+| nginx | node1 | 80 | единая точка входа, reverse proxy к обоим приложениям |
+| app1 (.NET MVC) | node1 | 5001 | Kestrel, systemd unit `app1.service` |
+| app2 (.NET MVC) | node1 | 5002 | Kestrel, systemd unit `app2.service` |
+| PostgreSQL | node2 | 5432 | две базы: `app1_db`, `app2_db` |
+
+Маршрутизация nginx по пути:
+- `http://192.168.56.11/app1/` → `http://127.0.0.1:5001/`;
+- `http://192.168.56.11/app2/` → `http://127.0.0.1:5002/`.
+
+Схема доступа к базам:
+
+| Приложение | База | Пользователь БД | Права |
+|------------|------|------------------|-------|
+| app1 | app1_db | app1_user | только своя база |
+| app2 | app2_db | app2_user | только своя база |
+
+Правила:
+- PostgreSQL слушает только `127.0.0.1` и `192.168.56.12`; в `pg_hba.conf` разрешён вход по паролю (`scram-sha-256`) только с адреса node1 (`192.168.56.11/32`) и только к своей базе.
+- Доступ к PostgreSQL с хоста и с других машин закрыт; проверяем это явно.
+- node3 используется для проверки восстановления бэкапов и как «чужой» узел при проверке прав.
+- Пароли БД хранятся в Ansible Vault; строки подключения попадают на сервер только через шаблон `appsettings.Production.json`.
+- Для MVC нужен **ASP.NET Core Runtime** из официального репозитория Microsoft для Debian 12. Пакет выбираем по `TargetFramework` приложений: например, для `net8.0` — `aspnetcore-runtime-8.0`. SDK на сервер не ставим.
+- Приложения получаем как готовые артефакты `dotnet publish`; сборка на сервере не требуется.
+
+## 2. Сеть
+
+На каждой виртуалке два адаптера:
+- **NAT (VMnet8)** — доступ в интернет для установки пакетов;
+- **Host-Only (VMnet1)** — постоянные адреса управляющей сети; весь Ansible-трафик идёт только через неё.
+
+Так не придётся менять схему сети после установки, а управляющие адреса не будут зависеть от DHCP NAT.
+
+### 2.1. План адресации
+
+| Узел | Host-Only (VMnet1) | NAT (VMnet8) |
+|------|--------------------|--------------|
+| Windows-хост | 192.168.56.1 | выдаётся DHCP VMware |
+| control | 192.168.56.10 | DHCP |
+| node1 | 192.168.56.11 | DHCP |
+| node2 | 192.168.56.12 | DHCP |
+| node3 | 192.168.56.13 | DHCP |
+
+- Подсеть управления: `192.168.56.0/24`.
+- Шлюз и DNS для Host-Only не задаём: маршрут по умолчанию и интернет должны идти через NAT-адаптер.
+- Если VMnet1 на хосте уже использует другую подсеть, задайте в Virtual Network Editor именно `192.168.56.0` или согласованно замените адреса во всех файлах репозитория.
+
+### 2.2. Настройка VMnet8 (NAT) в VMware Workstation Pro 25H2u1
+
+1. Открыть **Edit → Virtual Network Editor**.
+2. Нажать **Change Settings** (нужны права администратора Windows).
+3. Выбрать в списке **VMnet8**.
+4. Включить **NAT mode**, поставить галочки **Connect a host virtual adapter to this network** и **Use local DHCP service to distribute IP addresses to VMs**.
+5. Записать подсеть NAT (по умолчанию `192.168.x.0/24`) и нажать **NAT Settings…**. Убедиться, что шлюз NAT включён. Менять подсеть не нужно.
+6. Нажать **Apply → OK**.
+
+Проверка на хосте (PowerShell от администратора):
+
+```powershell
+Get-NetIPAddress -AddressFamily IPv4 | Where-Object InterfaceAlias -like "VMware Network Adapter VMnet8*"
+```
+
+Должен быть адрес из подсети NAT на адаптере `VMware Network Adapter VMnet8`.
+
+### 2.3. Настройка VMnet1 (Host-Only)
+
+1. В том же **Virtual Network Editor** выбрать **VMnet1**.
+2. Включить **Host-only**.
+3. Поставить галочку **Connect a host virtual adapter to this network**.
+4. Снять галочку **Use local DHCP service to distribute IP addresses to VMs**: адреса узлов задаём статически, DHCP здесь только мешает.
+5. В поле **Subnet IP** указать `192.168.56.0`, в **Subnet mask** — `255.255.255.0`.
+6. Нажать **Apply → OK**.
+
+Проверка на хосте:
+
+```powershell
+Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias "VMware Network Adapter VMnet1"
+```
+
+Ожидается адрес `192.168.56.1` с префиксом `/24`. Если адрес другой, исправить его в свойствах адаптера:
+
+```powershell
+New-NetIPAddress -InterfaceAlias "VMware Network Adapter VMnet1" -IPAddress 192.168.56.1 -PrefixLength 24
+```
+
+Если команда сообщает, что адрес уже существует, сначала удалить старый:
+
+```powershell
+Remove-NetIPAddress -InterfaceAlias "VMware Network Adapter VMnet1" -IPAddress <старый_адрес> -Confirm:$false
+```
+
+### 2.4. Адаптеры внутри каждой виртуалки
+
+Для **каждой** из четырёх ВМ (control, node1, node2, node3):
+
+1. Выключить ВМ (не suspend, а полное выключение).
+2. **VM → Settings → Hardware → Add… → Network Adapter → Finish**.
+3. Первый адаптер: **Custom → VMnet8**.
+4. Второй адаптер: **Custom → VMnet1**.
+5. Для обоих адаптеров включить **Connect at power on**.
+6. Нажать **OK** и включить ВМ.
+
+Итог: у каждой ВМ два интерфейса — `VMnet8` (NAT, интернет) и `VMnet1` (Host-Only, управление). Порядок адаптеров в списке не важен, важны имена сетей.
+
+### 2.5. Статические адреса Host-Only в Debian 12
+
+Имена интерфейсов смотреть на каждой ВМ:
+
+```bash
+ip -br link
+ip -br addr
+```
+
+Интерфейс, у которого есть адрес из NAT-подсети `192.168.x.x`, — это VMnet8. Второй интерфейс без адреса (или с адресом из другой подсети) — VMnet1. Обычно это `ens33` и `ens37`, но возможны `ens160`/`ens192`/`ens224` — ориентируемся на фактический вывод.
+
+Пример: пусть VMnet8 — `ens33`, VMnet1 — `ens37`.
+
+На **control** создать `/etc/network/interfaces.d/host-only`:
+
+```
+auto ens37
+iface ens37 inet static
+    address 192.168.56.10/24
+```
+
+На **node1** — то же самое, но `address 192.168.56.11/24`; на node2 — `.12`; на node3 — `.13`. Имя интерфейса подставить своё.
+
+Применить:
+
+```bash
+sudo ifup ens37
+```
+
+`ifup` поднимает только нужный интерфейс и не рвёт SSH. Команда `sudo systemctl restart networking` перезапускает все интерфейсы и обрывает текущую SSH-сессию — если используете её, выполняйте из консоли VMware.
+
+Проверить на каждой ВМ:
+
+```bash
+ip -br addr show ens37
+ip route
+ping -c 3 192.168.56.1
+ping -c 3 deb.debian.org
+```
+
+Ожидается:
+- на `ens37` адрес `192.168.56.1X/24`;
+- `default via 192.168.x.1 dev ens33` — маршрут по умолчанию через NAT, а не через Host-Only;
+- пинг `192.168.56.1` проходит;
+- пинг `deb.debian.org` проходит.
+
+Если Debian при установке уже настроил оба интерфейса через `/etc/network/interfaces`, файл `interfaces.d/host-only` должен переопределять только Host-Only интерфейс. Не дублировать один и тот же `iface` в двух файлах.
+
+### 2.6. Проверка сети между всеми узлами
+
+С **control**:
+
+```bash
+for ip in 192.168.56.11 192.168.56.12 192.168.56.13; do ping -c 2 "$ip"; done
+```
+
+С **Windows-хоста** (PowerShell):
+
+```powershell
+Test-NetConnection 192.168.56.10 -Port 22
+Test-NetConnection 192.168.56.11 -Port 22
+Test-NetConnection 192.168.56.12 -Port 22
+Test-NetConnection 192.168.56.13 -Port 22
+```
+
+Все проверки должны вернуть `TcpTestSucceeded : True`.
+
+Проверка маршрута SSH с хоста:
+
+```powershell
+ssh ansible@192.168.56.10
+```
+
+### 2.7. Что проверять после появления приложений и БД
+
+С хоста:
+
+```powershell
+Test-NetConnection 192.168.56.11 -Port 80    # nginx на node1
+Test-NetConnection 192.168.56.12 -Port 5432  # PostgreSQL на node2
+```
+
+Ожидается: порт `80` на node1 открыт, порт `5432` на node2 с хоста **закрыт** — PostgreSQL должен принимать подключения только с node1 (`192.168.56.11`). Это не ошибка сети, а правильная настройка `pg_hba.conf` и `listen_addresses`.
+
+### 2.8. Типовые ошибки
+
+| Симптом | Причина | Что проверить |
+|---------|---------|----------------|
+| Нет интернета в ВМ | Нет адаптера VMnet8 или он отключён | `ip -br link`, настройки ВМ, `ip route` |
+| `192.168.56.1` не пингуется с ВМ | VMnet1 отключён на хосте или другой подсеть | Virtual Network Editor, `Get-NetIPAddress` |
+| ВМ не пингуется с хоста | Host-Only интерфейс не поднят или неверный адрес | `ip -br addr`, файл `interfaces.d/host-only` |
+| Два адреса на одном интерфейсе | DHCP VMnet1 не отключён или дубль `iface` | Virtual Network Editor, `grep -r iface /etc/network/interfaces*` |
+| Маршрут по умолчанию через Host-Only | Указан `gateway` в файле Host-Only | Убрать `gateway`, оставить только `address` |
+| `Network is unreachable` при apt | Нет маршрута по умолчанию | `ip route`, адаптер VMnet8 |
+| SSH с хоста не подключается | Не установлен `openssh-server` или порт 22 закрыт | `systemctl status ssh`, `ss -lntp` |
+
+Если меняли подсеть VMnet1, поменяйте адреса синхронно в `LAB.md`, `/etc/hosts`, `inventory.ini` и во всех плейбуках.
+
+## 3. Что ставить
+
+### На виртуалки (Debian 12, минимальная установка)
+При установке Debian:
+- отключить всё лишнее (Desktop Environment не нужен), оставить `SSH server` + `standard system utilities`;
+- пароль root не задаём; создаём обычного пользователя `ansible`.
+
+Сразу после установки на **каждой** машине войти пользователем `ansible` и проверить доступ к sudo: `sudo -v`. Если пустой пароль root был задан при установке, установщик Debian добавляет этого пользователя в группу `sudo`.
+
+Установить Python на узлах и git на control:
+
+```
+# на node1, node2 и node3
+sudo apt update
+sudo apt install -y python3
+
+# на control
+sudo apt update
+sudo apt install -y ansible git python3
+```
+
+Проверить на control: `ansible --version`, `git --version`.
+Ansible есть в штатном репозитории Debian 12 (2.14.x) — для этого курса достаточно. На **node1–node3** Ansible не нужен: управление выполняется по SSH.
+
+### На хост (Windows)
+Не требуется ничего, кроме:
+- VMware Workstation (уже есть);
+- удобнее всего управлять виртуалками по SSH из Windows Terminal / PowerShell:
+  `ssh ansible@192.168.56.10`
+
+## 4. Первичная настройка (один раз)
+
+Все действия ниже выполняются пользователем `ansible` на control.
+
+1. Создать отдельный SSH-ключ для учебного стенда: `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_ansible_lab`.
+   Задать непустой passphrase. Запустить `ssh-agent` и добавить ключ:
+   ```
+   eval "$(ssh-agent -s)"
+   ssh-add ~/.ssh/id_ed25519_ansible_lab
+   ```
+2. Скопировать ключ на узлы: `ssh-copy-id -i ~/.ssh/id_ed25519_ansible_lab.pub ansible@192.168.56.11` (и `.12`, `.13`).
+3. Проверить вход без пароля: `ssh ansible@192.168.56.11 hostname`. Повторить для node2 и node3.
+4. В `/etc/hosts` на control добавить:
+   ```
+   192.168.56.10 control
+   192.168.56.11 node1
+   192.168.56.12 node2
+   192.168.56.13 node3
+   ```
+5. Создать в `/home/ansible/ansible` файл `inventory.ini`:
+   ```
+   [web]
+   node1 ansible_host=192.168.56.11
+
+   [db]
+   node2 ansible_host=192.168.56.12
+
+   [lab]
+   node3 ansible_host=192.168.56.13
+
+   [all:vars]
+   ansible_user=ansible
+   ansible_python_interpreter=/usr/bin/python3
+   ansible_ssh_private_key_file=/home/ansible/.ssh/id_ed25519_ansible_lab
+   ```
+6. Проверить доступ и privilege escalation:
+   ```
+   ansible all -i inventory.ini -m ping
+   ansible all -i inventory.ini -b -m command -a "id -u"
+   ```
+   Ожидание: все узлы отвечают `pong`, вторая команда выводит `0`.
+
+## 5. Снапшоты и проверка стенда
+
+1. После всех проверок выше сделать снапшоты VMware с именем `clean-debian-ansible`.
+2. В репозитории на control сохранить `inventory.ini` и последующие плейбуки. Снапшот VMware не заменяет git.
+3. Убедиться, что стенд восстанавливается:
+   - откатить node3 на `clean-debian-ansible`;
+   - запустить `ansible node3 -i inventory.ini -m ping`;
+   - получить `pong`.
+
+Дальнейшие эксперименты проводим после снапшота: вместо переустановки откатываем узлы и повторно применяем плейбук.
