@@ -1,22 +1,22 @@
-| control | 192.168.56.10 | DHCP |
+| control | ----| DHCP |
 login \ pass
 ---
 controluser \ toor
 root \ toor
 ---
-| node1 | 192.168.56.11 | DHCP |
+| node1 | ------ | DHCP |
 login \ pass
 ---
 node1user \  toor
 root \ toor
 ---
-| node2 | 192.168.56.12 | DHCP |
+| node2 | ----- | DHCP |
 login \ pass
 ---
 node2user \ toor
 root \ toor
 ---
-| node3 | 192.168.56.13 | DHCP |
+| node3 | ----- | DHCP |
 login \ pass
 ---
 node3user \ toor

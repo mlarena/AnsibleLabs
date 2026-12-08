@@ -3,6 +3,98 @@
 Всё железо: VMware Workstation Pro 25H2u1, Intel Core i9-14900HX, 64 ГБ RAM, 500 ГБ свободного места,
 дистрибутив `debian-12.12.0-amd64-DVD-1.iso`.
 
+## 0. Что проверить в PowerShell до начала работы
+
+Все команды ниже выполняются на Windows-хосте в PowerShell. Они показывают, что реально
+настроено в VMware и на сетевых адаптерах хоста. Выполните их до установки виртуалок и
+сохраните вывод: позже с ним можно сравнить результат после настройки.
+
+### 0.1. Сетевые адаптеры хоста
+
+```powershell
+Get-NetAdapter | Sort-Object Name |
+  Format-Table Name, InterfaceDescription, Status, MacAddress -AutoSize
+```
+
+В списке должны быть два адаптера VMware:
+- `VMware Network Adapter VMnet1` — Host-Only, статус `Up`;
+- `VMware Network Adapter VMnet8` — NAT, статус `Up`.
+
+Если их нет или статус `Disconnected`, значит в Virtual Network Editor не включён
+**Connect a host virtual adapter to this network** (разделы 2.2–2.3).
+
+### 0.2. Адреса и маски
+
+```powershell
+Get-NetIPAddress -AddressFamily IPv4 |
+  Sort-Object InterfaceAlias |
+  Format-Table InterfaceAlias, IPAddress, PrefixLength -AutoSize
+```
+
+Ожидается:
+- на `VMware Network Adapter VMnet1` — `192.168.56.1/24`;
+- на `VMware Network Adapter VMnet8` — адрес из подсети NAT, например `192.168.x.1/24`.
+
+Если VMnet1 имеет другой адрес или его нет, исправьте по разделу 2.3.
+
+Альтернатива, если удобнее смотреть всё сразу:
+
+```powershell
+ipconfig /all
+```
+
+### 0.3. Маршруты
+
+```powershell
+Get-NetRoute -AddressFamily IPv4 |
+  Sort-Object DestinationPrefix |
+  Format-Table DestinationPrefix, NextHop, InterfaceAlias -AutoSize
+```
+
+Смотрите строку `0.0.0.0/0` (маршрут по умолчанию): он должен идти через физический
+адаптер или `VMware Network Adapter VMnet8`, но не через VMnet1.
+
+### 0.4. Службы VMware
+
+```powershell
+Get-Service -Name "VMnetDHCP", "VMware NAT Service" |
+  Format-Table Name, Status, StartType -AutoSize
+```
+
+Обе службы должны быть `Running`. Если `Stopped`, запустите PowerShell от администратора:
+
+```powershell
+Start-Service "VMnetDHCP"
+Start-Service "VMware NAT Service"
+```
+
+### 0.5. Фактические параметры сетей VMware
+
+Эти файлы создаёт VMware; в них записаны подсеть, диапазон DHCP и шлюз NAT:
+
+```powershell
+Get-Content "C:\ProgramData\VMware\vmnetdhcp.conf"
+Get-Content "C:\ProgramData\VMware\vmnetnat.conf"
+```
+
+Что смотреть:
+- в `vmnetdhcp.conf` — блок `subnet 192.168.56.0 netmask 255.255.255.0` для VMnet1
+  (при выключенном DHCP на VMnet1 блока быть не должно) и блок NAT-подсети с `range`
+  и `option routers`;
+- в `vmnetnat.conf` — строку `ip = ...` в секции `[host]`: это адрес шлюза NAT
+  (обычно `192.168.x.2`).
+
+Если файлы недоступны, откройте PowerShell от администратора.
+
+### 0.6. Проверка связи с хост-адаптером
+
+```powershell
+Test-Connection -Count 2 192.168.56.1
+```
+
+Пинг должен проходить. Если нет — Host-Only сеть на хосте не работает, и настраивать
+ВМ бессмысленно: вернитесь к разделу 2.3.
+
 ## 1. Сколько виртуалок и зачем
 
 | Имя     | Роль                | CPU | RAM  | Диск |
@@ -48,6 +140,10 @@
 - Приложения получаем как готовые артефакты `dotnet publish`; сборка на сервере не требуется.
 
 ## 2. Сеть
+
+> **Порядок работ.** Разделы 2.2–2.4 (Virtual Network Editor и адаптеры ВМ) выполняются
+> до установки Debian. Статические адреса внутри Debian (2.5) настраиваются после
+> установки — раздел 3. Если начать с 2.5 на машине без Debian, настраивать нечего.
 
 На каждой виртуалке два адаптера:
 - **NAT (VMnet8)** — доступ в интернет для установки пакетов;
@@ -126,53 +222,120 @@ Remove-NetIPAddress -InterfaceAlias "VMware Network Adapter VMnet1" -IPAddress <
 
 Итог: у каждой ВМ два интерфейса — `VMnet8` (NAT, интернет) и `VMnet1` (Host-Only, управление). Порядок адаптеров в списке не важен, важны имена сетей.
 
+После установки Debian проверить, что оба адаптера видны в системе:
+
+```bash
+ip -br link
+```
+
+Кроме `lo` должно быть два интерфейса в состоянии `UP`. Если один из них `DOWN` или
+отсутствует, проверьте в настройках ВМ, что адаптер добавлен и у него включён
+**Connect at power on**.
+
 ### 2.5. Статические адреса Host-Only в Debian 12
 
-Имена интерфейсов смотреть на каждой ВМ:
+#### 2.5.1. Определить имена интерфейсов
+
+На каждой ВМ:
 
 ```bash
 ip -br link
 ip -br addr
 ```
 
-Интерфейс, у которого есть адрес из NAT-подсети `192.168.x.x`, — это VMnet8. Второй интерфейс без адреса (или с адресом из другой подсети) — VMnet1. Обычно это `ens33` и `ens37`, но возможны `ens160`/`ens192`/`ens224` — ориентируемся на фактический вывод.
+- Интерфейс, у которого есть адрес из NAT-подсети (`192.168.x.x`), — это VMnet8.
+- Второй интерфейс без адреса — VMnet1 (Host-Only).
 
-Пример: пусть VMnet8 — `ens33`, VMnet1 — `ens37`.
+Обычно это `ens33` и `ens37`, но бывает `ens160`/`ens192`/`ens224`/`enp0s3`/`enp0s8` —
+ориентируйтесь на фактический вывод и подставляйте своё имя.
 
-На **control** создать `/etc/network/interfaces.d/host-only`:
+Если виден только один интерфейс (кроме `lo`), второй адаптер не добавлен в ВМ или у него
+снят **Connect at power on** — вернитесь к разделу 2.4. Если адреса есть у обоих
+интерфейсов, на VMnet1 не выключен DHCP — вернитесь к разделу 2.3.
 
+Пример: VMnet8 — `ens33`, VMnet1 — `ens37`.
+
+#### 2.5.2. Проверить текущую конфигурацию
+
+```bash
+cat /etc/network/interfaces
+ls -l /etc/network/interfaces.d/
+grep -rn "iface" /etc/network/interfaces /etc/network/interfaces.d/
 ```
+
+Требования:
+- в `/etc/network/interfaces` должна быть строка `source /etc/network/interfaces.d/*`
+  (или `source-directory /etc/network/interfaces.d`). Если её нет — добавьте:
+  ```bash
+  echo 'source /etc/network/interfaces.d/*' | sudo tee -a /etc/network/interfaces
+  ```
+- для Host-Only интерфейса (`ens37`) не должно быть второго блока `iface ens37 ...`
+  ни в `/etc/network/interfaces`, ни в `interfaces.d/`. Если установщик Debian уже
+  прописал там `iface ens37 inet dhcp`, удалите или закомментируйте этот блок, иначе
+  получится дубль и `ifup` не применит статический адрес.
+
+#### 2.5.3. Создать файл статического адреса
+
+На **control**:
+
+```bash
+sudo tee /etc/network/interfaces.d/host-only >/dev/null <<'EOF'
 auto ens37
 iface ens37 inet static
     address 192.168.56.10/24
+EOF
+sudo chown root:root /etc/network/interfaces.d/host-only
+sudo chmod 644 /etc/network/interfaces.d/host-only
 ```
 
-На **node1** — то же самое, но `address 192.168.56.11/24`; на node2 — `.12`; на node3 — `.13`. Имя интерфейса подставить своё.
+На **node1** — `address 192.168.56.11/24`, на **node2** — `.12`, на **node3** — `.13`.
+Имя интерфейса подставить своё.
 
-Применить:
+Права `644 root:root` обязательны: ifupdown игнорирует файлы, доступные на запись группе
+или остальным.
+
+#### 2.5.4. Применить и проверить
 
 ```bash
+sudo ifquery ens37          # покажет, как ifupdown разобрал конфигурацию
 sudo ifup ens37
-```
-
-`ifup` поднимает только нужный интерфейс и не рвёт SSH. Команда `sudo systemctl restart networking` перезапускает все интерфейсы и обрывает текущую SSH-сессию — если используете её, выполняйте из консоли VMware.
-
-Проверить на каждой ВМ:
-
-```bash
 ip -br addr show ens37
 ip route
 ping -c 3 192.168.56.1
 ping -c 3 deb.debian.org
 ```
 
+`ifup` поднимает только нужный интерфейс и не рвёт SSH. Команда
+`sudo systemctl restart networking` перезапускает все интерфейсы и обрывает текущую
+SSH-сессию — если используете её, выполняйте из консоли VMware.
+
 Ожидается:
 - на `ens37` адрес `192.168.56.1X/24`;
-- `default via 192.168.x.1 dev ens33` — маршрут по умолчанию через NAT, а не через Host-Only;
+- `default via 192.168.x.2 dev ens33` — маршрут по умолчанию через NAT-адаптер
+  (шлюз обычно `.2`; точное значение сверьте с `ip route` и `vmnetnat.conf` из раздела 0.5);
 - пинг `192.168.56.1` проходит;
 - пинг `deb.debian.org` проходит.
 
-Если Debian при установке уже настроил оба интерфейса через `/etc/network/interfaces`, файл `interfaces.d/host-only` должен переопределять только Host-Only интерфейс. Не дублировать один и тот же `iface` в двух файлах.
+#### 2.5.5. Если адрес не появился
+
+| Симптом | Причина | Что сделать |
+|---------|---------|-------------|
+| `ifup: unknown interface ens37` | нет блока `iface ens37` или не подключён `interfaces.d` | проверить `grep`, добавить `source /etc/network/interfaces.d/*` |
+| `ifup: Cannot find device "ens37"` | неверное имя интерфейса | взять имя из `ip -br link` |
+| `RTNETLINK answers: File exists` | адрес уже назначен (DHCP или дубль `iface`) | `ip -br addr show ens37`, убрать дубль блока `iface` |
+| `ifup` без ошибок, адреса нет | файл проигнорирован из-за прав или интерфейсом управляет NetworkManager | `ls -l /etc/network/interfaces.d/`, `systemctl status NetworkManager` |
+| адрес есть, пинг `192.168.56.1` не идёт | VMnet1 не поднят на хосте | раздел 0, Virtual Network Editor |
+| нет интернета, `Network is unreachable` | нет маршрута по умолчанию через NAT | `ip route`, адаптер VMnet8 |
+
+Для разбора смотрите журнал:
+
+```bash
+sudo journalctl -u networking -n 50 --no-pager
+```
+
+Если Debian при установке уже настроил оба интерфейса через `/etc/network/interfaces`,
+файл `interfaces.d/host-only` должен переопределять только Host-Only интерфейс.
+Не дублировать один и тот же `iface` в двух файлах.
 
 ### 2.6. Проверка сети между всеми узлами
 
@@ -208,7 +371,20 @@ Test-NetConnection 192.168.56.11 -Port 80    # nginx на node1
 Test-NetConnection 192.168.56.12 -Port 5432  # PostgreSQL на node2
 ```
 
-Ожидается: порт `80` на node1 открыт, порт `5432` на node2 с хоста **закрыт** — PostgreSQL должен принимать подключения только с node1 (`192.168.56.11`). Это не ошибка сети, а правильная настройка `pg_hba.conf` и `listen_addresses`.
+Ожидается: порт `80` на node1 открыт. Порт `5432` на node2 может отвечать на уровне TCP,
+потому что PostgreSQL слушает адрес `192.168.56.12` в подсети `192.168.56.0/24`, куда
+входит и Windows-хост. Запрет доступа выполняется не на уровне порта, а в `pg_hba.conf`:
+для `192.168.56.1` там нет правила, поэтому подключение отклоняется при аутентификации.
+
+`Test-NetConnection` проверяет только доступность порта. Реальный запрет подключения
+проверяется `psql` с node3 (этап 4.3 плана):
+
+```bash
+psql -h 192.168.56.12 -U app1_user -d app1_db
+```
+
+Должен быть отказ. Если порт `5432` не отвечает вовсе — проверьте `listen_addresses`
+и `ss -lntp` на node2.
 
 ### 2.8. Типовые ошибки
 
@@ -220,6 +396,8 @@ Test-NetConnection 192.168.56.12 -Port 5432  # PostgreSQL на node2
 | Два адреса на одном интерфейсе | DHCP VMnet1 не отключён или дубль `iface` | Virtual Network Editor, `grep -r iface /etc/network/interfaces*` |
 | Маршрут по умолчанию через Host-Only | Указан `gateway` в файле Host-Only | Убрать `gateway`, оставить только `address` |
 | `Network is unreachable` при apt | Нет маршрута по умолчанию | `ip route`, адаптер VMnet8 |
+| `ifup: unknown interface` | Нет блока `iface` или не подключён `interfaces.d` | раздел 2.5.2, `grep -rn iface /etc/network/interfaces*` |
+| `ifup` без ошибок, адреса нет | Файл с правами шире `644` или интерфейсом управляет NetworkManager | `ls -l /etc/network/interfaces.d/`, `systemctl status NetworkManager` |
 | SSH с хоста не подключается | Не установлен `openssh-server` или порт 22 закрыт | `systemctl status ssh`, `ss -lntp` |
 
 Если меняли подсеть VMnet1, поменяйте адреса синхронно в `LAB.md`, `/etc/hosts`, `inventory.ini` и во всех плейбуках.
