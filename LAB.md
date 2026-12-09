@@ -92,8 +92,24 @@ Get-Content "C:\ProgramData\VMware\vmnetnat.conf"
 Test-Connection -Count 2 192.168.56.1
 ```
 
-Пинг должен проходить. Если нет — Host-Only сеть на хосте не работает, и настраивать
-ВМ бессмысленно: вернитесь к разделу 2.3.
+Если пинг не проходит, это ещё не значит, что Host-Only сеть сломана: Windows Defender
+Firewall по умолчанию блокирует входящий ICMP на адаптерах VMware. Проверьте сеть по TCP
+(после установки Debian и `openssh-server`):
+
+```powershell
+Test-NetConnection 192.168.56.10 -Port 22
+```
+
+`TcpTestSucceeded : True` подтверждает, что сеть работает. Если нужен и ICMP, разрешите
+его правилом (PowerShell от администратора):
+
+```powershell
+New-NetFirewallRule -DisplayName "VMnet1 ICMPv4" -Direction Inbound -Protocol ICMPv4 `
+  -IcmpType 8 -Action Allow -InterfaceAlias "VMware Network Adapter VMnet1"
+```
+
+Связь между виртуалками проверяется отдельно в разделе 2.6 — она от firewall хоста
+не зависит и является основной проверкой для Ansible.
 
 ## 1. Сколько виртуалок и зачем
 
@@ -301,7 +317,7 @@ sudo ifquery ens37          # покажет, как ifupdown разобрал �
 sudo ifup ens37
 ip -br addr show ens37
 ip route
-ping -c 3 192.168.56.1
+ping -c 3 192.168.56.11     # с control; на других ВМ — на control .10
 ping -c 3 deb.debian.org
 ```
 
@@ -309,12 +325,17 @@ ping -c 3 deb.debian.org
 `sudo systemctl restart networking` перезапускает все интерфейсы и обрывает текущую
 SSH-сессию — если используете её, выполняйте из консоли VMware.
 
+`ifup: interface ens37 already configured` — не ошибка: интерфейс уже был поднят.
+
 Ожидается:
 - на `ens37` адрес `192.168.56.1X/24`;
 - `default via 192.168.x.2 dev ens33` — маршрут по умолчанию через NAT-адаптер
   (шлюз обычно `.2`; точное значение сверьте с `ip route` и `vmnetnat.conf` из раздела 0.5);
-- пинг `192.168.56.1` проходит;
+- пинг между виртуалками по адресам `192.168.56.1X` проходит;
 - пинг `deb.debian.org` проходит.
+
+Пинг `192.168.56.1` (Windows-хост) может не проходить из-за Windows Defender Firewall —
+это не признак ошибки настройки, см. раздел 0.6.
 
 #### 2.5.5. Если адрес не появился
 
@@ -324,7 +345,7 @@ SSH-сессию — если используете её, выполняйте 
 | `ifup: Cannot find device "ens37"` | неверное имя интерфейса | взять имя из `ip -br link` |
 | `RTNETLINK answers: File exists` | адрес уже назначен (DHCP или дубль `iface`) | `ip -br addr show ens37`, убрать дубль блока `iface` |
 | `ifup` без ошибок, адреса нет | файл проигнорирован из-за прав или интерфейсом управляет NetworkManager | `ls -l /etc/network/interfaces.d/`, `systemctl status NetworkManager` |
-| адрес есть, пинг `192.168.56.1` не идёт | VMnet1 не поднят на хосте | раздел 0, Virtual Network Editor |
+| адрес есть, пинг `192.168.56.1` не идёт | Windows Defender Firewall блокирует ICMP | раздел 0.6; связь между ВМ проверить по 2.6 |
 | нет интернета, `Network is unreachable` | нет маршрута по умолчанию через NAT | `ip route`, адаптер VMnet8 |
 
 Для разбора смотрите журнал:
@@ -344,6 +365,9 @@ sudo journalctl -u networking -n 50 --no-pager
 ```bash
 for ip in 192.168.56.11 192.168.56.12 192.168.56.13; do ping -c 2 "$ip"; done
 ```
+
+Ожидается 0% потерь до каждого адреса. Это основная проверка Host-Only сети для Ansible:
+трафик идёт напрямую между виртуалками и не зависит от firewall Windows-хоста.
 
 С **Windows-хоста** (PowerShell):
 
@@ -391,7 +415,7 @@ psql -h 192.168.56.12 -U app1_user -d app1_db
 | Симптом | Причина | Что проверить |
 |---------|---------|----------------|
 | Нет интернета в ВМ | Нет адаптера VMnet8 или он отключён | `ip -br link`, настройки ВМ, `ip route` |
-| `192.168.56.1` не пингуется с ВМ | VMnet1 отключён на хосте или другой подсеть | Virtual Network Editor, `Get-NetIPAddress` |
+| `192.168.56.1` не пингуется с ВМ | Windows Defender Firewall блокирует ICMP или VMnet1 в другой подсети | `Get-NetIPAddress`, раздел 0.6 |
 | ВМ не пингуется с хоста | Host-Only интерфейс не поднят или неверный адрес | `ip -br addr`, файл `interfaces.d/host-only` |
 | Два адреса на одном интерфейсе | DHCP VMnet1 не отключён или дубль `iface` | Virtual Network Editor, `grep -r iface /etc/network/interfaces*` |
 | Маршрут по умолчанию через Host-Only | Указан `gateway` в файле Host-Only | Убрать `gateway`, оставить только `address` |
@@ -404,27 +428,77 @@ psql -h 192.168.56.12 -U app1_user -d app1_db
 
 ## 3. Что ставить
 
-### На виртуалки (Debian 12, минимальная установка)
+### 3.1. Учётная запись `ansible` на всех узлах
+
+Виртуалки уже установлены. На каждой из четырёх машин есть пользователь, созданный
+при установке (`controluser`, `node1user`, `node2user`, `node3user`), и `root`.
+Эти учётные записи **не удаляем и не переименовываем**.
+
+Для Ansible создаётся отдельная учётная запись `ansible` — на всех четырёх машинах,
+включая control. Выполнять от `root` на каждой ВМ.
+
+**Все команды лабораторной неинтерактивные.** Ни одна из них не должна ждать ввода:
+ввод пароля или подтверждения ломает воспроизводимость и приводит к ошибкам.
+
+```bash
+apt update
+apt install -y sudo openssl
+useradd -m -s /bin/bash -G sudo -p "$(openssl passwd -6 'toor')" ansible
+echo 'ansible ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/ansible
+chmod 440 /etc/sudoers.d/ansible
+```
+
+Пароль `ansible` — `toor`, как и у остальных учётных записей стенда (`vm.md`).
+Хэш создаётся `openssl passwd -6` (SHA-512), поэтому `useradd` не запрашивает пароль
+и не требует ввода.
+
+Проверка на каждой ВМ (неинтерактивная):
+
+```bash
+id ansible
+passwd -S ansible
+sudo -l -U ansible
+```
+
+Ожидается:
+- в выводе `id` есть группа `sudo` (например, `27(sudo)`);
+- `passwd -S` показывает `ansible P ...` (`P` — пароль установлен);
+- `sudo -l -U ansible` показывает строку `(ALL) NOPASSWD: ALL`.
+
+Если `id` не показывает группу `sudo`, повторите `usermod -aG sudo ansible` и проверьте
+`id ansible`. Если `sudo -l -U ansible` не показывает `NOPASSWD`, проверьте
+`ls -l /etc/sudoers.d/ansible` — права должны быть `440 root:root`.
+
+Проверки в разделе 4 используют `become`; благодаря `NOPASSWD` в `/etc/sudoers.d/ansible`
+пароль не запрашивается.
+
+### 3.2. Пакеты
+
+На **node1, node2, node3** от `root`:
+
+```bash
+apt update
+apt install -y python3
+```
+
+На **control** от `root`:
+
+```bash
+apt update
+apt install -y ansible git python3 sshpass
+```
+
+Проверить на control: `ansible --version`, `git --version`.
+Ansible есть в штатном репозитории Debian 12 (2.14.x) — для этого курса достаточно.
+На **node1–node3** Ansible не нужен: управление выполняется по SSH.
+
+### 3.3. Справочно: параметры установки Debian
 При установке Debian:
 - отключить всё лишнее (Desktop Environment не нужен), оставить `SSH server` + `standard system utilities`;
 - пароль root не задаём; создаём обычного пользователя `ansible`.
 
-Сразу после установки на **каждой** машине войти пользователем `ansible` и проверить доступ к sudo: `sudo -v`. Если пустой пароль root был задан при установке, установщик Debian добавляет этого пользователя в группу `sudo`.
-
-Установить Python на узлах и git на control:
-
-```
-# на node1, node2 и node3
-sudo apt update
-sudo apt install -y python3
-
-# на control
-sudo apt update
-sudo apt install -y ansible git python3
-```
-
-Проверить на control: `ansible --version`, `git --version`.
-Ansible есть в штатном репозитории Debian 12 (2.14.x) — для этого курса достаточно. На **node1–node3** Ansible не нужен: управление выполняется по SSH.
+Если ставите ВМ заново, можно сразу создать пользователя `ansible` и не выполнять 3.1.
+На текущем стенде учётная запись `ansible` создаётся по разделу 3.1.
 
 ### На хост (Windows)
 Не требуется ничего, кроме:
@@ -436,14 +510,24 @@ Ansible есть в штатном репозитории Debian 12 (2.14.x) —
 
 Все действия ниже выполняются пользователем `ansible` на control.
 
-1. Создать отдельный SSH-ключ для учебного стенда: `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_ansible_lab`.
-   Задать непустой passphrase. Запустить `ssh-agent` и добавить ключ:
+1. Создать отдельный SSH-ключ для учебного стенда без passphrase, чтобы дальше не было
+   интерактивного ввода:
    ```
-   eval "$(ssh-agent -s)"
-   ssh-add ~/.ssh/id_ed25519_ansible_lab
+   ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519_ansible_lab
    ```
-2. Скопировать ключ на узлы: `ssh-copy-id -i ~/.ssh/id_ed25519_ansible_lab.pub ansible@192.168.56.11` (и `.12`, `.13`).
-3. Проверить вход без пароля: `ssh ansible@192.168.56.11 hostname`. Повторить для node2 и node3.
+2. Скопировать ключ на узлы одной неинтерактивной командой (`sshpass` установлен в 3.2):
+   ```
+   for ip in 192.168.56.11 192.168.56.12 192.168.56.13; do
+     sshpass -p 'toor' ssh-copy-id -o StrictHostKeyChecking=no \
+       -i ~/.ssh/id_ed25519_ansible_lab.pub "ansible@$ip"
+   done
+   ```
+   `StrictHostKeyChecking=no` убирает вопрос о fingerprint нового хоста.
+3. Проверить вход без пароля (ключ и `BatchMode` исключают любой запрос ввода):
+   ```
+   ssh -i ~/.ssh/id_ed25519_ansible_lab -o BatchMode=yes ansible@192.168.56.11 hostname
+   ```
+   Повторить для `.12` и `.13`. Ожидается имя узла без запроса пароля.
 4. В `/etc/hosts` на control добавить:
    ```
    192.168.56.10 control
@@ -473,6 +557,7 @@ Ansible есть в штатном репозитории Debian 12 (2.14.x) —
    ansible all -i inventory.ini -b -m command -a "id -u"
    ```
    Ожидание: все узлы отвечают `pong`, вторая команда выводит `0`.
+   Пароль не запрашивается: `become` работает через `NOPASSWD` из раздела 3.1.
 
 ## 5. Снапшоты и проверка стенда
 
